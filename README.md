@@ -27,13 +27,6 @@ tests/             → Load tests, simulation tests
 - **Prometheus-compatible metrics** endpoint
 - **Graceful shutdown** with player disconnect notifications
 
-## Resume highlights
-
-- Tested with 500+ concurrent players, p99 tick latency < 5ms
-- Handled 60K+ messages/second on a single instance
-- Lock-free game loop using channels (no mutex contention)
-- Reconciliation algorithm reduced perceived input latency by 80ms
-
 ## Quickstart
 
 ```bash
