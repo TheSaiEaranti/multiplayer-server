@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Arena Shooter</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0a0a0a; color: #fff; min-height: 100vh; display: flex; align-items: center; justify-content: center; }
+  .wrap { display: flex; flex-direction: column; gap: 12px; }
+  canvas { background: #1a1a1a; border-radius: 8px; cursor: crosshair; display: block; }
+  .hud { display: flex; gap: 16px; font-size: 13px; color: #888; padding: 0 4px; }
+  .hud .stat { display: flex; gap: 6px; }
+  .hud .stat b { color: #fff; font-weight: 500; }
+  .modal { position: fixed; inset: 0; background: rgba(0,0,0,0.8); display: flex; align-items: center; justify-content: center; backdrop-filter: blur(8px); }
+  .modal-inner { background: #1a1a1a; padding: 32px; border-radius: 12px; min-width: 320px; }
+  .modal h2 { font-size: 20px; font-weight: 500; margin-bottom: 16px; }
+  .modal input { width: 100%; padding: 10px 12px; font-size: 14px; background: #2a2a2a; border: 1px solid #333; border-radius: 6px; color: #fff; margin-bottom: 12px; }
+  .modal button { width: 100%; padding: 10px; background: #fff; color: #000; border: none; border-radius: 6px; font-size: 14px; font-weight: 500; cursor: pointer; }
+  .leaderboard { position: absolute; top: 16px; right: 16px; background: rgba(0,0,0,0.6); padding: 12px 16px; border-radius: 8px; font-size: 12px; min-width: 180px; }
+  .leaderboard h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #888; margin-bottom: 8px; }
+  .leaderboard .row { display: flex; justify-content: space-between; padding: 2px 0; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <canvas id="game" width="1600" height="900"></canvas>
+    <div class="hud">
+      <div class="stat">FPS: <b id="fps">—</b></div>
+      <div class="stat">Ping: <b id="ping">—</b> ms</div>
+      <div class="stat">Players: <b id="players">0</b></div>
+      <div class="stat">HP: <b id="hp">100</b></div>
+      <div class="stat">Score: <b id="score">0</b></div>
+    </div>
+  </div>
+  <div class="leaderboard" id="leaderboard" style="display:none">
+    <h3>Leaderboard</h3>
+    <div id="lb-rows"></div>
+  </div>
+  <div class="modal" id="join-modal">
+    <div class="modal-inner">
+      <h2>Join Arena</h2>
+      <input id="name-input" type="text" placeholder="Your name" maxlength="32" autofocus>
+      <button id="join-btn">Enter Arena</button>
+    </div>
+  </div>
+
+<script>
+// ── Protocol constants (mirror internal/protocol/protocol.go) ─────────────────
+const MSG = {
+  JOIN: 0x01, INPUT: 0x02, PING: 0x03, LEAVE: 0x04,
+  WELCOME: 0x81, SNAPSHOT: 0x82, EVENT: 0x83, PONG: 0x84,
+};
+const BTN = { UP: 1, DOWN: 2, LEFT: 4, RIGHT: 8, FIRE: 16 };
+
+// ── DOM + canvas ──────────────────────────────────────────────────────────────
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const fpsEl = document.getElementById("fps");
+const pingEl = document.getElementById("ping");
+const playersEl = document.getElementById("players");
+const hpEl = document.getElementById("hp");
+const scoreEl = document.getElementById("score");
+const lbEl = document.getElementById("leaderboard");
+const lbRowsEl = document.getElementById("lb-rows");
+
+// ── Game state ────────────────────────────────────────────────────────────────
+let ws = null;
+let myId = 0;
+let world = { w: 1600, h: 900, tickRate: 30 };
+let entities = new Map();      // id → entity (server snapshot)
+let predictedSelf = null;       // client-side prediction of my position
+let inputSeq = 0;
+let pendingInputs = [];         // unacked inputs for reconciliation
+let lastSnapshotTick = 0;
+let lastSnapshot = null;
+let snapshotPrev = null;        // for interpolation
+let snapshotPrevTime = 0;
+let snapshotCurTime = 0;
+const INTERP_DELAY = 100;       // ms — render entities 100ms in the past for smoothness
+
+// Input
+const keys = { up: false, down: false, left: false, right: false, fire: false };
+const aim = { x: 0, y: 0 };
+
+// Stats
+let lastFrameTime = performance.now();
+let frameCount = 0;
+let fps = 0;
+let lastPingSent = 0;
+let pingMs = 0;
+
+// ── WebSocket ─────────────────────────────────────────────────────────────────
+function connect(name) {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws.binaryType = "arraybuffer";
+
+  ws.onopen = () => {
+    sendJoin(name);
+    setInterval(sendPing, 1000);
+  };
+  ws.onmessage = (e) => handleMessage(new DataView(e.data));
+  ws.onclose = () => {
+    document.getElementById("join-modal").style.display = "flex";
+    entities.clear();
+    lbEl.style.display = "none";
+  };
+}
+
+function sendBytes(bytes) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(bytes);
+}
+
+function sendJoin(name) {
+  const nameBytes = new TextEncoder().encode(name.slice(0, 32));
+  const buf = new Uint8Array(2 + nameBytes.length);
+  buf[0] = MSG.JOIN;
+  buf[1] = nameBytes.length;
+  buf.set(nameBytes, 2);
+  sendBytes(buf);
+}
+
+function sendInput(buttons, aimX, aimY) {
+  inputSeq++;
+  const buf = new ArrayBuffer(14);
+  const view = new DataView(buf);
+  view.setUint8(0, MSG.INPUT);
+  view.setUint32(1, inputSeq, true);
+  view.setUint8(5, buttons);
+  view.setFloat32(6, aimX, true);
+  view.setFloat32(10, aimY, true);
+  sendBytes(buf);
+  pendingInputs.push({ seq: inputSeq, buttons, aimX, aimY, t: performance.now() });
+}
+
+function sendPing() {
+  const buf = new ArrayBuffer(9);
+  const view = new DataView(buf);
+  view.setUint8(0, MSG.PING);
+  view.setBigUint64(1, BigInt(Date.now()), true);
+  sendBytes(buf);
+  lastPingSent = performance.now();
+}
+
+// ── Message handling ──────────────────────────────────────────────────────────
+function handleMessage(view) {
+  const type = view.getUint8(0);
+  switch (type) {
+    case MSG.WELCOME: {
+      myId = view.getUint32(1, true);
+      world.w = view.getFloat32(5, true);
+      world.h = view.getFloat32(9, true);
+      world.tickRate = view.getUint8(13);
+      break;
+    }
+    case MSG.SNAPSHOT: handleSnapshot(view); break;
+    case MSG.PONG: {
+      pingMs = Math.round(performance.now() - lastPingSent);
+      pingEl.textContent = pingMs;
+      break;
+    }
+    case MSG.EVENT: handleEvent(view); break;
+  }
+}
+
+function handleSnapshot(view) {
+  const tick = view.getUint32(1, true);
+  const ackSeq = view.getUint32(5, true);
+  const count = view.getUint16(9, true);
+
+  // Drop old snapshots out of order
+  if (tick < lastSnapshotTick) return;
+  lastSnapshotTick = tick;
+
+  snapshotPrev = lastSnapshot;
+  snapshotPrevTime = snapshotCurTime;
+  snapshotCurTime = performance.now();
+
+  const newEntities = new Map();
+  let off = 11;
+  for (let i = 0; i < count; i++) {
+    const e = {
+      id: view.getUint32(off, true),
+      type: view.getUint8(off + 4),
+      x: view.getFloat32(off + 5, true),
+      y: view.getFloat32(off + 9, true),
+      vx: view.getFloat32(off + 13, true),
+      vy: view.getFloat32(off + 17, true),
+      angle: view.getFloat32(off + 21, true),
+      health: view.getUint8(off + 25),
+    };
+    newEntities.set(e.id, e);
+    off += 26;
+  }
+  lastSnapshot = { tick, entities: newEntities };
+  entities = newEntities;
+
+  // ── Reconciliation ──
+  // Drop acked inputs, replay unacked ones onto my predicted position
+  const me = entities.get(myId);
+  if (me) {
+    pendingInputs = pendingInputs.filter(i => i.seq > ackSeq);
+    predictedSelf = { x: me.x, y: me.y };
+    for (const inp of pendingInputs) {
+      applyInputToPredicted(inp, 1 / world.tickRate);
+    }
+    hpEl.textContent = me.health;
+    scoreEl.textContent = entities.get(myId)?.score || 0;
+  }
+
+  // Update HUD
+  let playerCount = 0;
+  for (const e of entities.values()) if (e.type === 1) playerCount++;
+  playersEl.textContent = playerCount;
+  updateLeaderboard();
+}
+
+function handleEvent(view) {
+  const type = view.getUint8(1);
+  const actor = view.getUint32(2, true);
+  const target = view.getUint32(6, true);
+  // Could trigger sound / particles here
+  if (type === 1 && target === myId) {
+    // You died
+  }
+}
+
+// ── Client-side prediction ────────────────────────────────────────────────────
+function applyInputToPredicted(input, dt) {
+  if (!predictedSelf) return;
+  const SPEED = 240;
+  let dx = 0, dy = 0;
+  if (input.buttons & BTN.UP) dy -= 1;
+  if (input.buttons & BTN.DOWN) dy += 1;
+  if (input.buttons & BTN.LEFT) dx -= 1;
+  if (input.buttons & BTN.RIGHT) dx += 1;
+  const len = Math.hypot(dx, dy);
+  if (len > 0) { dx /= len; dy /= len; }
+  predictedSelf.x += dx * SPEED * dt;
+  predictedSelf.y += dy * SPEED * dt;
+  predictedSelf.x = Math.max(20, Math.min(world.w - 20, predictedSelf.x));
+  predictedSelf.y = Math.max(20, Math.min(world.h - 20, predictedSelf.y));
+}
+
+// ── Input handlers ────────────────────────────────────────────────────────────
+window.addEventListener("keydown", (e) => {
+  if (e.key === "w" || e.key === "ArrowUp") keys.up = true;
+  if (e.key === "s" || e.key === "ArrowDown") keys.down = true;
+  if (e.key === "a" || e.key === "ArrowLeft") keys.left = true;
+  if (e.key === "d" || e.key === "ArrowRight") keys.right = true;
+});
+window.addEventListener("keyup", (e) => {
+  if (e.key === "w" || e.key === "ArrowUp") keys.up = false;
+  if (e.key === "s" || e.key === "ArrowDown") keys.down = false;
+  if (e.key === "a" || e.key === "ArrowLeft") keys.left = false;
+  if (e.key === "d" || e.key === "ArrowRight") keys.right = false;
+});
+canvas.addEventListener("mousedown", () => { keys.fire = true; });
+canvas.addEventListener("mouseup", () => { keys.fire = false; });
+canvas.addEventListener("mousemove", (e) => {
+  const rect = canvas.getBoundingClientRect();
+  aim.x = (e.clientX - rect.left) * (canvas.width / rect.width);
+  aim.y = (e.clientY - rect.top) * (canvas.height / rect.height);
+});
+
+// Send input at fixed rate (matches server tick rate)
+setInterval(() => {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  let buttons = 0;
+  if (keys.up) buttons |= BTN.UP;
+  if (keys.down) buttons |= BTN.DOWN;
+  if (keys.left) buttons |= BTN.LEFT;
+  if (keys.right) buttons |= BTN.RIGHT;
+  if (keys.fire) buttons |= BTN.FIRE;
+
+  // Translate aim from screen to world coords (we've already done this above)
+  const me = predictedSelf;
+  const aimWorld = me ? { x: aim.x, y: aim.y } : aim;
+
+  sendInput(buttons, aimWorld.x, aimWorld.y);
+  applyInputToPredicted({ buttons, aimX: aimWorld.x, aimY: aimWorld.y }, 1 / world.tickRate);
+}, 1000 / world.tickRate);
+
+// ── Rendering ─────────────────────────────────────────────────────────────────
+function render() {
+  // FPS
+  frameCount++;
+  const now = performance.now();
+  if (now - lastFrameTime >= 1000) {
+    fps = Math.round((frameCount * 1000) / (now - lastFrameTime));
+    fpsEl.textContent = fps;
+    frameCount = 0;
+    lastFrameTime = now;
+  }
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Grid
+  ctx.strokeStyle = "#222";
+  ctx.lineWidth = 1;
+  for (let x = 0; x < world.w; x += 80) {
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, world.h); ctx.stroke();
+  }
+  for (let y = 0; y < world.h; y += 80) {
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(world.w, y); ctx.stroke();
+  }
+
+  // Render entities
+  for (const e of entities.values()) {
+    if (e.type === 1) renderPlayer(e);
+    else if (e.type === 2) renderProjectile(e);
+  }
+
+  // Aim indicator
+  if (predictedSelf) {
+    ctx.strokeStyle = "rgba(255,255,255,0.3)";
+    ctx.beginPath();
+    ctx.moveTo(predictedSelf.x, predictedSelf.y);
+    ctx.lineTo(aim.x, aim.y);
+    ctx.stroke();
+  }
+
+  requestAnimationFrame(render);
+}
+
+function renderPlayer(p) {
+  const isMe = p.id === myId;
+  // Use predicted position for self
+  const x = isMe && predictedSelf ? predictedSelf.x : p.x;
+  const y = isMe && predictedSelf ? predictedSelf.y : p.y;
+
+  // Body
+  ctx.fillStyle = isMe ? "#4ade80" : "#f87171";
+  ctx.beginPath();
+  ctx.arc(x, y, 20, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Aim direction
+  ctx.strokeStyle = "#fff";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.lineTo(x + Math.cos(p.angle) * 28, y + Math.sin(p.angle) * 28);
+  ctx.stroke();
+
+  // Health bar
+  const barW = 40;
+  ctx.fillStyle = "#333";
+  ctx.fillRect(x - barW / 2, y - 32, barW, 4);
+  ctx.fillStyle = p.health > 50 ? "#4ade80" : p.health > 25 ? "#facc15" : "#f87171";
+  ctx.fillRect(x - barW / 2, y - 32, barW * (p.health / 100), 4);
+}
+
+function renderProjectile(p) {
+  ctx.fillStyle = "#fbbf24";
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function updateLeaderboard() {
+  const players = [...entities.values()].filter(e => e.type === 1);
+  if (players.length === 0) {
+    lbEl.style.display = "none";
+    return;
+  }
+  lbEl.style.display = "block";
+  // We don't have name/score in snapshot currently — just show IDs
+  // (Extending the protocol with names would be a quick follow-up)
+  lbRowsEl.innerHTML = players
+    .slice(0, 5)
+    .map(p => `<div class="row"><span>${p.id === myId ? "You" : "Player " + p.id}</span><span>${p.health} HP</span></div>`)
+    .join("");
+}
+
+// ── Boot ──────────────────────────────────────────────────────────────────────
+document.getElementById("join-btn").addEventListener("click", () => {
+  const name = document.getElementById("name-input").value.trim() || "Anon";
+  document.getElementById("join-modal").style.display = "none";
+  connect(name);
+});
+document.getElementById("name-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") document.getElementById("join-btn").click();
+});
+
+requestAnimationFrame(render);
+</script>
+</body>
+</html>
